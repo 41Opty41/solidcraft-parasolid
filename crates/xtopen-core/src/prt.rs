@@ -863,6 +863,7 @@ pub fn merge_brep_models(models: Vec<BrepModel>, header: Option<XtHeader>) -> Re
                             fin_index: bump(ce.fin_index, off),
                         })
                         .collect(),
+                    isolated_vertex: bump_opt(lp.isolated_vertex, off),
                 })
                 .collect();
             merged.faces.insert(

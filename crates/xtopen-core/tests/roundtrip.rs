@@ -24,6 +24,7 @@ fn parses_and_exports_synthetic_xb_and_xt() {
         "box.x_t",
         "cylinder.x_b",
         "cone_frustum.x_b",
+        "cone_apex.x_b",
         "plate_with_hole.x_b",
         "sphere.x_b",
         "two_boxes.x_b",
@@ -133,7 +134,7 @@ fn tessellation_and_mass_properties_closed_solids() {
         .join("solidcraft-parasolid")
         .join("tests");
 
-    let cases: [(&str, f64, f64); 6] = [
+    let cases: [(&str, f64, f64); 7] = [
         ("box.x_b", 1000.0, 1e-6),
         ("colored_box.x_b", 24000.0, 1e-6),
         ("assembly_two_parts.x_b", 2000.0, 1e-6),
@@ -141,6 +142,12 @@ fn tessellation_and_mass_properties_closed_solids() {
         (
             "cone_frustum.x_b",
             (std::f64::consts::PI * 20.0 / 3.0) * (100.0 + 40.0 + 16.0),
+            0.02,
+        ),
+        (
+            "cone_apex.x_b",
+            std::f64::consts::PI * 16.0 * 20.0
+                + (std::f64::consts::PI * 16.0 * (4.0 / 3.0f64.sqrt())) / 3.0,
             0.02,
         ),
         (
@@ -180,4 +187,127 @@ fn tessellation_and_mass_properties_closed_solids() {
     assert!(sph_props.is_closed, "sphere.x_b not closed");
     let sph_exp = (4.0 / 3.0) * std::f64::consts::PI * 1000.0;
     assert!((sph_props.volume - sph_exp).abs() / sph_exp < 0.05);
+}
+
+#[test]
+fn dropped_face_reports_warning() {
+    use std::collections::BTreeMap;
+    use xtopen_core::{
+        dumps_step_with_warnings, Appearance, BodyInfo, BrepModel, CurveData, CurveKind, Edge,
+        Face, Loop, Sense, SurfaceData, SurfaceKind, Vertex, XtHeader, Coedge,
+    };
+
+    let mut vertices = BTreeMap::new();
+    vertices.insert(1, Vertex { index: 1, node_id: 1, point: [0.0, 0.0, 0.0], tolerance: 1e-7 });
+    vertices.insert(2, Vertex { index: 2, node_id: 2, point: [0.01, 0.0, 0.0], tolerance: 1e-7 });
+    vertices.insert(3, Vertex { index: 3, node_id: 3, point: [0.0, 0.01, 0.0], tolerance: 1e-7 });
+    let mut edges = BTreeMap::new();
+    for (ei, p, d) in [
+        (10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        (11, [0.01, 0.0, 0.0], [-0.70710678, 0.70710678, 0.0]),
+        (12, [0.0, 0.01, 0.0], [0.0, -1.0, 0.0]),
+    ] {
+        edges.insert(
+            ei,
+            Edge {
+                index: ei,
+                node_id: ei,
+                sense: Sense::Plus,
+                tolerance: 1e-7,
+                curve_index: None,
+                curve: CurveData {
+                    sense: Sense::Plus,
+                    kind: CurveKind::Line { origin: p, dir: d },
+                    sp_surface: None,
+                },
+            },
+        );
+    }
+    let mut faces = BTreeMap::new();
+    faces.insert(
+        20,
+        Face {
+            index: 20,
+            node_id: 20,
+            shell_index: Some(1),
+            sense: Sense::Plus,
+            face_sense: Sense::Plus,
+            surface_sense: Sense::Plus,
+            surface_index: None,
+            surface: SurfaceData {
+                sense: Sense::Plus,
+                kind: SurfaceKind::Plane {
+                    origin: [0.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    x_axis: [1.0, 0.0, 0.0],
+                },
+            },
+            loops: vec![Loop {
+                index: 30,
+                coedges: vec![
+                    Coedge { edge_index: 10, sense: Sense::Plus, start_vertex: Some(1), end_vertex: Some(2), fin_index: 40 },
+                    Coedge { edge_index: 11, sense: Sense::Plus, start_vertex: Some(2), end_vertex: Some(3), fin_index: 41 },
+                    Coedge { edge_index: 12, sense: Sense::Plus, start_vertex: Some(3), end_vertex: Some(1), fin_index: 42 },
+                ],
+                isolated_vertex: None,
+            }],
+            tolerance: 1e-7,
+            appearance: Appearance::default(),
+        },
+    );
+    faces.insert(
+        21,
+        Face {
+            index: 21,
+            node_id: 21,
+            shell_index: Some(1),
+            sense: Sense::Plus,
+            face_sense: Sense::Plus,
+            surface_sense: Sense::Plus,
+            surface_index: None,
+            surface: SurfaceData {
+                sense: Sense::Plus,
+                kind: SurfaceKind::Cone {
+                    origin: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, -1.0],
+                    x_axis: [1.0, 0.0, 0.0],
+                    radius: 0.01,
+                    sin_half_angle: 0.5,
+                    cos_half_angle: 0.8660254037844386,
+                },
+            },
+            loops: vec![Loop {
+                index: 31,
+                coedges: Vec::new(),
+                isolated_vertex: None,
+            }],
+            tolerance: 1e-7,
+            appearance: Appearance::default(),
+        },
+    );
+    let model = BrepModel {
+        header: XtHeader::default(),
+        bodies: vec![BodyInfo {
+            index: 100,
+            node_id: 100,
+            body_type: Some(2),
+            shell_indices: vec![1],
+            face_count: 2,
+            name: None,
+            appearance: Appearance::default(),
+        }],
+        vertices,
+        edges,
+        faces,
+        surfaces: BTreeMap::new(),
+        curves: BTreeMap::new(),
+        assemblies: Vec::new(),
+        instances: Vec::new(),
+        attributes: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let (_step, warnings) = dumps_step_with_warnings(&model, &StepOptions::default());
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "dropped_face");
+    assert!(warnings[0].subject.contains("face #21"));
 }

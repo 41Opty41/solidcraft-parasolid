@@ -1,0 +1,16 @@
+{
+  "entry": "import",
+  "file": "cone_apex.x_b",
+  "expect": {
+    "reply": {
+      "bodies": 1
+    },
+    "model": {
+      "body_count": 1,
+      "total": {
+        "volume_mm3": 1044.0048332901865
+      }
+    },
+    "tolerance": 0.001
+  }
+}

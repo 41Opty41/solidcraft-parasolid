@@ -230,9 +230,7 @@ impl<'a> Cur<'a> {
     }
 
     fn index(&mut self) -> Result<Option<i64>, XtError> {
-        let Some(rem) = self.i16()? else {
-            return Ok(None);
-        };
+        let rem = self.i16_raw()?;
         if rem == 0 {
             return Ok(None);
         }
@@ -829,4 +827,51 @@ pub fn parse_xb(raw_data: &[u8]) -> Result<ParseResult, XtError> {
         nodes,
         remaining_bytes: data.len().saturating_sub(c.p),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xt_writer::write_xb_nodes;
+
+    #[test]
+    fn roundtrip_large_node_indices_past_65531() {
+        // Indices crossing 32767 and hitting wire = q*32767 + 32764 (rem == UNSET_I == -32764)
+        let test_indices = [1i64, 32766, 32767, 32768, 65530, 65531, 65534, 98297, 100000];
+        let nodes: Vec<XtNode> = test_indices
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| {
+                let target = test_indices[(i + 1) % test_indices.len()];
+                XtNode {
+                    type_id: 29,
+                    name: "POINT".to_string(),
+                    index: idx,
+                    fields: vec![
+                        ("node_id".to_string(), vec![XtValue::Int(idx)]),
+                        ("attributes_groups".to_string(), vec![XtValue::Null]),
+                        ("owner".to_string(), vec![XtValue::Int(target)]),
+                        ("next".to_string(), vec![XtValue::Null]),
+                        ("previous".to_string(), vec![XtValue::Null]),
+                        (
+                            "pvec".to_string(),
+                            vec![XtValue::Vec3([Some(1.0), Some(2.0), Some(idx as f64)])],
+                        ),
+                    ],
+                    varlen: None,
+                    offset: 0,
+                }
+            })
+            .collect();
+
+        let bytes = write_xb_nodes(&nodes, None).expect("write_xb_nodes");
+        let parsed = parse_xb(&bytes).expect("parse_xb with indices > 65531");
+        assert_eq!(parsed.nodes.len(), test_indices.len());
+        for (i, (&exp_idx, node)) in test_indices.iter().zip(parsed.nodes.iter()).enumerate() {
+            assert_eq!(node.index, exp_idx);
+            let exp_target = test_indices[(i + 1) % test_indices.len()];
+            assert_eq!(node.get_i64("owner"), Some(exp_target));
+            assert_eq!(node.get_vec3("pvec"), Some([1.0, 2.0, exp_idx as f64]));
+        }
+    }
 }

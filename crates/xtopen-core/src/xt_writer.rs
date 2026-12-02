@@ -1176,6 +1176,35 @@ pub fn brep_to_xt_nodes(model: &BrepModel) -> ParseResult {
         let mut loop_ids = Vec::new();
         for lp in &f.loops {
             if lp.coedges.is_empty() {
+                if let Some(vi) = lp.isolated_vertex {
+                    if let Some(&xt_vi) = vert_xt.get(&vi) {
+                        let li = b.alloc();
+                        let fid = b.alloc();
+                        b.add_node(
+                            17,
+                            Some(fid),
+                            None,
+                            vec![
+                                ("loop", vec![XtValue::Int(li)]),
+                                ("forward", vec![XtValue::Int(fid)]),
+                                ("backward", vec![XtValue::Int(fid)]),
+                                ("vertex", vec![XtValue::Int(xt_vi)]),
+                                ("edge", vec![XtValue::Null]),
+                                ("sense", vec![XtValue::Byte(b'+')]),
+                            ],
+                        );
+                        b.add_node(
+                            15,
+                            Some(li),
+                            None,
+                            vec![
+                                ("halfedge", vec![XtValue::Int(fid)]),
+                                ("face", vec![XtValue::Int(fi)]),
+                            ],
+                        );
+                        loop_ids.push(li);
+                    }
+                }
                 continue;
             }
             let li = b.alloc();

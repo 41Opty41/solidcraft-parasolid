@@ -450,6 +450,7 @@ pub struct Coedge {
 pub struct Loop {
     pub index: i64,
     pub coedges: Vec<Coedge>,
+    pub isolated_vertex: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1068,7 +1069,13 @@ pub fn extract_brep(parsed: &ParseResult) -> BrepModel {
                 break;
             };
             let mut coedges = Vec::new();
-            let start_fin = ln.get_i64("halfedge");
+            let mut isolated_vertex = None;
+            let start_fin = ln.get_i64("halfedge").filter(|&i| i != 0);
+            if let Some(fi) = start_fin {
+                if nodes.get(&fi).is_some_and(|node| node.type_id == 18) {
+                    isolated_vertex = Some(fi);
+                }
+            }
             let mut cur_fin = start_fin;
             let mut seen_f = BTreeSet::new();
             while let Some(fi) = cur_fin {
@@ -1078,12 +1085,15 @@ pub fn extract_brep(parsed: &ParseResult) -> BrepModel {
                 let Some(&fn_node) = nodes.get(&fi) else {
                     break;
                 };
+                if fn_node.type_id == 18 {
+                    break;
+                }
                 let fwd_idx = fn_node.get_i64("forward");
                 let bwd_idx = fn_node.get_i64("backward");
                 let start_vertex = bwd_idx
                     .and_then(|bi| nodes.get(&bi).copied())
                     .and_then(|bn| bn.get_i64("vertex"));
-                if let Some(e_idx) = fn_node.get_i64("edge") {
+                if let Some(e_idx) = fn_node.get_i64("edge").filter(|&e| e != 0) {
                     coedges.push(Coedge {
                         edge_index: e_idx,
                         sense: Sense::from_xt(fn_node.get_first("sense")),
@@ -1091,13 +1101,22 @@ pub fn extract_brep(parsed: &ParseResult) -> BrepModel {
                         end_vertex: fn_node.get_i64("vertex"),
                         fin_index: fi,
                     });
+                } else if isolated_vertex.is_none() {
+                    isolated_vertex = fn_node.get_i64("vertex").filter(|&v| v != 0);
                 }
                 cur_fin = fwd_idx;
                 if cur_fin == start_fin {
                     break;
                 }
             }
-            loops.push(Loop { index: li, coedges });
+            if !coedges.is_empty() {
+                isolated_vertex = None;
+            }
+            loops.push(Loop {
+                index: li,
+                coedges,
+                isolated_vertex,
+            });
             l_idx = ln.get_i64("next");
         }
 

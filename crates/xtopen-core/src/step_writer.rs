@@ -5,9 +5,10 @@ use std::fmt::Write;
 
 use crate::model::{
     extract_brep, transform_curve_data, transform_surface_data, Appearance, AssemblyInfo,
-    BodyInfo, BrepModel, Coedge, CurveData, CurveKind, Edge, Face, InstanceInfo, Loop, NurbsCurve,
-    NurbsSurface, SurfaceData, SurfaceKind, Transform3D,
+    BodyInfo, BrepModel, Coedge, ConversionWarning, CurveData, CurveKind, Edge, Face,
+    InstanceInfo, Loop, NurbsCurve, NurbsSurface, SurfaceData, SurfaceKind, Transform3D,
 };
+use crate::tessellate::{eval_bspline_dim, eval_surface_pt, expand_knots};
 use crate::xb::{ParseResult, XtError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,206 +160,6 @@ fn step_bool(flag: bool) -> &'static str {
         ".T."
     } else {
         ".F."
-    }
-}
-
-fn expand_knots(knots: &[f64], mults: &[usize]) -> Vec<f64> {
-    let total: usize = mults.iter().sum();
-    let mut out = Vec::with_capacity(total);
-    for (&k, &m) in knots.iter().zip(mults.iter()) {
-        for _ in 0..m {
-            out.push(k);
-        }
-    }
-    out
-}
-
-fn eval_bspline_dim<const D: usize>(
-    t: f64,
-    degree: usize,
-    knots: &[f64],
-    mults: &[usize],
-    poles: &[[f64; D]],
-    weights: Option<&[f64]>,
-) -> [f64; D] {
-    if poles.is_empty() {
-        return [0.0; D];
-    }
-    let u = expand_knots(knots, mults);
-    let n = poles.len() - 1;
-    let p = degree.min(n);
-    if u.len() <= n + 1 || p == 0 {
-        return poles[0];
-    }
-
-    let k = if t <= u[p] {
-        let mut k = p;
-        while k < n && u[k + 1] == u[p] {
-            k += 1;
-        }
-        k
-    } else if t >= u[n + 1] {
-        n
-    } else {
-        let mut lo = p;
-        let mut hi = n + 1;
-        let mut mid = (lo + hi) / 2;
-        while t < u[mid] || t >= u[mid + 1] {
-            if t < u[mid] {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-            mid = (lo + hi) / 2;
-            if hi - lo <= 1 {
-                break;
-            }
-        }
-        mid
-    };
-
-    let mut d = Vec::with_capacity(p + 1);
-    let mut dw = Vec::with_capacity(p + 1);
-    for j in 0..=p {
-        let idx = (k + j).saturating_sub(p).min(n);
-        let w = weights.and_then(|ws| ws.get(idx).copied()).unwrap_or(1.0);
-        let mut pt = [0.0; D];
-        for c in 0..D {
-            pt[c] = poles[idx][c] * w;
-        }
-        d.push(pt);
-        dw.push(w);
-    }
-
-    for r in 1..=p {
-        for j in (r..=p).rev() {
-            let i = k + j - p;
-            let denom = u[i + p + 1 - r] - u[i];
-            let alpha = if denom.abs() < 1e-15 {
-                0.0
-            } else {
-                (t - u[i]) / denom
-            };
-            for c in 0..D {
-                d[j][c] = (1.0 - alpha) * d[j - 1][c] + alpha * d[j][c];
-            }
-            dw[j] = (1.0 - alpha) * dw[j - 1] + alpha * dw[j];
-        }
-    }
-
-    let mut out = d[p];
-    if weights.is_some() {
-        let w = if dw[p].abs() > 1e-15 { dw[p] } else { 1.0 };
-        for c in 0..D {
-            out[c] /= w;
-        }
-    }
-    out
-}
-
-fn eval_surface_pt(surf: &SurfaceData, u: f64, v: f64) -> [f64; 3] {
-    match &surf.kind {
-        SurfaceKind::Plane {
-            origin,
-            normal,
-            x_axis,
-        } => {
-            let (z, x) = ortho_frame(*normal, *x_axis);
-            let y = v_cross(z, x);
-            [
-                origin[0] + u * x[0] + v * y[0],
-                origin[1] + u * x[1] + v * y[1],
-                origin[2] + u * x[2] + v * y[2],
-            ]
-        }
-        SurfaceKind::Cylinder {
-            origin,
-            axis,
-            x_axis,
-            radius,
-        } => {
-            let (z, x) = ortho_frame(*axis, *x_axis);
-            let y = v_cross(z, x);
-            let (su, cu) = u.sin_cos();
-            [
-                origin[0] + radius * (cu * x[0] + su * y[0]) + v * z[0],
-                origin[1] + radius * (cu * x[1] + su * y[1]) + v * z[1],
-                origin[2] + radius * (cu * x[2] + su * y[2]) + v * z[2],
-            ]
-        }
-        SurfaceKind::Cone {
-            origin,
-            axis,
-            x_axis,
-            radius,
-            sin_half_angle,
-            cos_half_angle,
-        } => {
-            let tan_a = if cos_half_angle.abs() > 1e-15 {
-                sin_half_angle / cos_half_angle
-            } else {
-                0.0
-            };
-            let (z, x) = ortho_frame(*axis, *x_axis);
-            let y = v_cross(z, x);
-            let rad = radius + v * tan_a;
-            let (su, cu) = u.sin_cos();
-            [
-                origin[0] - v * z[0] + rad * (cu * x[0] + su * y[0]),
-                origin[1] - v * z[1] + rad * (cu * x[1] + su * y[1]),
-                origin[2] - v * z[2] + rad * (cu * x[2] + su * y[2]),
-            ]
-        }
-        SurfaceKind::Sphere {
-            centre,
-            axis,
-            x_axis,
-            radius,
-        } => {
-            let (z, x) = ortho_frame(*axis, *x_axis);
-            let y = v_cross(z, x);
-            let (su, cu) = u.sin_cos();
-            let (sv, cv) = v.sin_cos();
-            [
-                centre[0] + radius * (cv * (cu * x[0] + su * y[0]) + sv * z[0]),
-                centre[1] + radius * (cv * (cu * x[1] + su * y[1]) + sv * z[1]),
-                centre[2] + radius * (cv * (cu * x[2] + su * y[2]) + sv * z[2]),
-            ]
-        }
-        SurfaceKind::Torus {
-            centre,
-            axis,
-            x_axis,
-            major_radius,
-            minor_radius,
-        } => {
-            let (z, x) = ortho_frame(*axis, *x_axis);
-            let y = v_cross(z, x);
-            let (su, cu) = u.sin_cos();
-            let (sv, cv) = v.sin_cos();
-            let radial = major_radius + minor_radius * cv;
-            [
-                centre[0] + radial * (cu * x[0] + su * y[0]) + minor_radius * sv * z[0],
-                centre[1] + radial * (cu * x[1] + su * y[1]) + minor_radius * sv * z[1],
-                centre[2] + radial * (cu * x[2] + su * y[2]) + minor_radius * sv * z[2],
-            ]
-        }
-        SurfaceKind::Nurbs(ns) => {
-            if ns.poles.is_empty() {
-                return [u, v, 0.0];
-            }
-            let row_pts: Vec<[f64; 3]> = ns
-                .poles
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    let w = ns.weights.as_ref().and_then(|ws| ws.get(i).map(Vec::as_slice));
-                    eval_bspline_dim(v, ns.v_degree, &ns.v_knots, &ns.v_mults, row, w)
-                })
-                .collect();
-            eval_bspline_dim(u, ns.u_degree, &ns.u_knots, &ns.u_mults, &row_pts, None)
-        }
-        _ => [u, v, 0.0],
     }
 }
 
@@ -622,6 +423,7 @@ struct StepBuilder {
     vert_cache: BTreeMap<i64, usize>,
     surf_cache: BTreeMap<i64, (usize, bool)>,
     edge_cache: BTreeMap<i64, (usize, usize, usize, bool)>,
+    warnings: Vec<ConversionWarning>,
 }
 
 impl StepBuilder {
@@ -644,6 +446,7 @@ impl StepBuilder {
             vert_cache: BTreeMap::new(),
             surf_cache: BTreeMap::new(),
             edge_cache: BTreeMap::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -801,6 +604,9 @@ impl StepBuilder {
     fn emit_nurbs_curve(&mut self, nc: &NurbsCurve) -> usize {
         let pt_ids: Vec<usize> = nc.poles.iter().map(|&p| self.point(p)).collect();
         let eid = self.alloc_entity_start();
+        let is_closed = nc.closed
+            && nc.poles.len() >= 2
+            && sq_dist(nc.poles[0], *nc.poles.last().unwrap()) < 1e-10;
         let is_rat = nc.rational
             && nc
                 .weights
@@ -813,7 +619,7 @@ impl StepBuilder {
             let _ = write!(
                 self.data_buf,
                 "),.UNSPECIFIED.,{},.F.) B_SPLINE_CURVE_WITH_KNOTS((",
-                step_bool(nc.closed)
+                step_bool(is_closed)
             );
             push_usize_list(&mut self.data_buf, &nc.multiplicities);
             self.data_buf.push_str("),(");
@@ -830,7 +636,7 @@ impl StepBuilder {
             let _ = write!(
                 self.data_buf,
                 "),.UNSPECIFIED.,{},.F.,(",
-                step_bool(nc.closed)
+                step_bool(is_closed)
             );
             push_usize_list(&mut self.data_buf, &nc.multiplicities);
             self.data_buf.push_str("),(");
@@ -1007,12 +813,15 @@ impl StepBuilder {
                         }
                     }
                     let u_exp = expand_knots(&nc.knots, &nc.multiplicities);
-                    let (t0, t1) = if let (Some(&a), Some(&b)) = (u_exp.first(), u_exp.last()) {
+                    let n_ctrl = nc.poles_2d.len().saturating_sub(1);
+                    let p = nc.degree.min(n_ctrl);
+                    let (t0, t1) = if u_exp.len() > n_ctrl + 1 && p < u_exp.len() {
+                        (u_exp[p], u_exp[n_ctrl + 1])
+                    } else if let (Some(&a), Some(&b)) = (u_exp.first(), u_exp.last()) {
                         (a, b)
                     } else {
                         (0.0, 1.0)
                     };
-                    let nsamp = (2 * nc.poles_2d.len() + 1).max(17);
                     let default_plane = SurfaceData {
                         sense: crate::model::Sense::Plus,
                         kind: SurfaceKind::Plane {
@@ -1022,6 +831,17 @@ impl StepBuilder {
                         },
                     };
                     let host_ref = curve.sp_surface.as_ref().unwrap_or(&default_plane);
+                    let mut nsamp = (2 * nc.poles_2d.len() + 1).max(17);
+                    match &host_ref.kind {
+                        SurfaceKind::Nurbs(ns) => {
+                            let max_poles = ns.poles.len().max(ns.poles.first().map_or(0, Vec::len));
+                            nsamp = nsamp.max((2 * max_poles + 1).min(257));
+                        }
+                        SurfaceKind::Plane { .. } => {}
+                        _ => {
+                            nsamp = nsamp.max(65);
+                        }
+                    }
                     let mut sampled_3d = Vec::with_capacity(nsamp);
                     for k in 0..nsamp {
                         let t = t0 + (t1 - t0) * (k as f64) / ((nsamp - 1) as f64);
@@ -1035,8 +855,16 @@ impl StepBuilder {
                         );
                         sampled_3d.push(eval_surface_pt(host_ref, uv[0], uv[1]));
                     }
+                    if sampled_3d.len() >= 2 {
+                        let last = *sampled_3d.last().unwrap();
+                        let d2 = sq_dist(sampled_3d[0], last);
+                        if d2 < 1e-10 || (nc.closed && d2 < 1e-6) {
+                            *sampled_3d.last_mut().unwrap() = sampled_3d[0];
+                        }
+                    }
                     let mut lifted = interpolate_cubic_bspline(&sampled_3d);
-                    lifted.closed = nc.closed;
+                    lifted.closed = lifted.poles.len() >= 2
+                        && sq_dist(lifted.poles[0], *lifted.poles.last().unwrap()) < 1e-10;
                     let first = sampled_3d[0];
                     return (self.emit_nurbs_curve(&lifted), first);
                 }
@@ -1107,8 +935,7 @@ impl StepBuilder {
                 sin_half_angle,
                 cos_half_angle,
             } => {
-                let neg_a = [-axis[0], -axis[1], -axis[2]];
-                let ax = self.axis2(*origin, neg_a, *x_axis);
+                let ax = self.axis2(*origin, *axis, *x_axis);
                 let ha = sin_half_angle.abs().atan2(*cos_half_angle);
                 let eid = self.alloc_entity_start();
                 let _ = write!(self.data_buf, "CONICAL_SURFACE('',#{ax},");
@@ -1117,7 +944,6 @@ impl StepBuilder {
                 push_step_real(&mut self.data_buf, ha);
                 self.data_buf.push(')');
                 self.finish_entity();
-                flip = true;
                 eid
             }
             SurfaceKind::Sphere {
@@ -1355,6 +1181,22 @@ impl StepBuilder {
                         oe_ids.push(oe_id);
                     }
                     if oe_ids.is_empty() {
+                        if let Some(vi) = lp.isolated_vertex {
+                            if let Some(v) = model.vertices.get(&vi) {
+                                let pt = match tf {
+                                    Some(t) => t.apply_point(v.point),
+                                    None => v.point,
+                                };
+                                let vid = self.emit_vertex(v.index, pt);
+                                let vloop_id = self.alloc_entity_start();
+                                let _ = write!(self.data_buf, "VERTEX_LOOP('',#{vid})");
+                                self.finish_entity();
+                                let bid = self.alloc_entity_start();
+                                let _ = write!(self.data_buf, "FACE_BOUND('',#{vloop_id},.T.)");
+                                self.finish_entity();
+                                bound_ids.push(bid);
+                            }
+                        }
                         continue;
                     }
                     let loop_id = self.alloc_entity_start();
@@ -1375,6 +1217,15 @@ impl StepBuilder {
                 }
 
                 if bound_ids.is_empty() {
+                    self.warnings.push(ConversionWarning {
+                        code: "dropped_face".into(),
+                        subject: format!("face #{}", f.index),
+                        message: format!(
+                            "Skipped {} face #{} because it has no valid boundary loops",
+                            f.surface.type_name(),
+                            f.index
+                        ),
+                    });
                     continue;
                 }
                 let mut face_sense = if surf_flip {
@@ -1654,7 +1505,7 @@ impl StepBuilder {
         Some((pd, rep))
     }
 
-    fn build(mut self, model: &BrepModel) -> String {
+    fn build(mut self, model: &BrepModel) -> (String, Vec<ConversionWarning>) {
         let app_ctx = self.emit_str(match self.schema {
             StepSchema::Ap214 => {
                 "APPLICATION_CONTEXT('core data for automotive mechanical design processes')"
@@ -1848,7 +1699,7 @@ impl StepBuilder {
         out.push_str(&self.data_buf);
         let _ = writeln!(out, "ENDSEC;");
         let _ = writeln!(out, "END-ISO-10303-21;");
-        out
+        (out, self.warnings)
     }
 }
 
@@ -1936,8 +1787,15 @@ fn pick_outer_loop_index(face: &Face, model: &BrepModel) -> usize {
     best_i
 }
 
-pub fn dumps_step(model: &BrepModel, opts: &StepOptions) -> String {
+pub fn dumps_step_with_warnings(
+    model: &BrepModel,
+    opts: &StepOptions,
+) -> (String, Vec<ConversionWarning>) {
     StepBuilder::new(opts).build(model)
+}
+
+pub fn dumps_step(model: &BrepModel, opts: &StepOptions) -> String {
+    dumps_step_with_warnings(model, opts).0
 }
 
 pub fn convert_parsed_to_step(parsed: &ParseResult, opts: &StepOptions) -> Result<String, XtError> {

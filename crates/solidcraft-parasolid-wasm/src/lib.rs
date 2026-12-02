@@ -72,9 +72,14 @@ impl Guest for Importer {
             .warnings
             .iter()
             .map(|w| {
+                let title = if w.code == "dropped_face" {
+                    "Dropped XT face"
+                } else {
+                    "Unsupported XT entity substituted"
+                };
                 json!({
                     "severity": "degraded",
-                    "title": "Unsupported XT entity substituted",
+                    "title": title,
                     "subject": w.subject,
                     "message": w.message,
                     "code": w.code

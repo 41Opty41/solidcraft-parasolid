@@ -432,7 +432,11 @@ fn append_mesh_body(
                     fin_index: fin_idx,
                 });
             }
-            loops.push(Loop { index: li, coedges });
+            loops.push(Loop {
+                index: li,
+                coedges,
+                isolated_vertex: None,
+            });
         }
         model.faces.insert(
             fi,

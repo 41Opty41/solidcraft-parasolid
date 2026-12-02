@@ -24,7 +24,10 @@ pub use prt::{
     is_prt_bytes, merge_brep_models, parse_prt_primary, PrtArchive, PrtContainerKind, PrtStream,
     PrtStreamKind,
 };
-pub use step_writer::{convert_parsed_to_step, dumps_step, StepOptions, StepSchema, StepUnits};
+pub use step_writer::{
+    convert_parsed_to_step, dumps_step, dumps_step_with_warnings, StepOptions, StepSchema,
+    StepUnits,
+};
 pub use tessellate::{tessellate_brep, write_obj_string, write_stl_binary_bytes, TessMesh};
 pub use xb::{parse_xb, ParseResult, XtError, XtHeader, XtNode, XtValue};
 pub use xt::parse_xt;
@@ -103,13 +106,14 @@ pub fn parse_and_extract_brep(data: &[u8]) -> Result<BrepModel, XtError> {
 }
 
 pub fn convert_bytes_to_step(data: &[u8], opts: &StepOptions) -> Result<ConvertOutput, XtError> {
-    let model = parse_and_extract_brep(data)?;
+    let mut model = parse_and_extract_brep(data)?;
     if model.faces.is_empty() {
         return Err(XtError::Unsupported(
             "Parasolid file contains no B-rep faces to import".into(),
         ));
     }
-    let step = dumps_step(&model, opts);
+    let (step, step_warnings) = dumps_step_with_warnings(&model, opts);
+    model.warnings.extend(step_warnings);
     Ok(ConvertOutput {
         step,
         bodies: model.bodies.len(),
@@ -120,7 +124,7 @@ pub fn convert_bytes_to_step(data: &[u8], opts: &StepOptions) -> Result<ConvertO
         vertices: model.vertices.len(),
         format_kind: model.header.format_kind.clone(),
         schema_name: model.header.schema_name.clone(),
-        warnings: model.warnings.clone(),
+        warnings: model.warnings,
     })
 }
 

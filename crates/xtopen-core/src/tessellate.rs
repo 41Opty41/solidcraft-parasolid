@@ -71,7 +71,7 @@ fn ortho_frame(z_raw: [f64; 3], x_raw: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3
     (x, y, z)
 }
 
-fn expand_knots(knots: &[f64], mults: &[usize]) -> Vec<f64> {
+pub(crate) fn expand_knots(knots: &[f64], mults: &[usize]) -> Vec<f64> {
     let mut out = Vec::with_capacity(mults.iter().sum());
     for (&k, &m) in knots.iter().zip(mults.iter()) {
         out.extend(std::iter::repeat_n(k, m));
@@ -79,7 +79,7 @@ fn expand_knots(knots: &[f64], mults: &[usize]) -> Vec<f64> {
     out
 }
 
-fn eval_bspline_dim<const D: usize>(
+pub(crate) fn eval_bspline_dim<const D: usize>(
     t: f64,
     degree: usize,
     knots: &[f64],
@@ -96,6 +96,7 @@ fn eval_bspline_dim<const D: usize>(
     if u.len() <= n + 1 || p == 0 {
         return poles[0];
     }
+    let t = t.clamp(u[p], u[n + 1]);
     let k = if t <= u[p] {
         let mut k = p;
         while k < n && u[k + 1] == u[p] {
@@ -103,7 +104,11 @@ fn eval_bspline_dim<const D: usize>(
         }
         k
     } else if t >= u[n + 1] {
-        n
+        let mut k = n;
+        while k > p && u[k] == u[n + 1] {
+            k -= 1;
+        }
+        k
     } else {
         let mut lo = p;
         let mut hi = n + 1;
@@ -225,7 +230,7 @@ fn eval_nurbs_curve_pt(nc: &NurbsCurve, sp_surface: Option<&SurfaceData>, t: f64
     )
 }
 
-fn eval_surface_pt(surf: &SurfaceData, u: f64, v: f64) -> [f64; 3] {
+pub(crate) fn eval_surface_pt(surf: &SurfaceData, u: f64, v: f64) -> [f64; 3] {
     match &surf.kind {
         SurfaceKind::Plane {
             origin,
@@ -270,9 +275,9 @@ fn eval_surface_pt(surf: &SurfaceData, u: f64, v: f64) -> [f64; 3] {
             let rad = radius + v * tan_a;
             let (su, cu) = u.sin_cos();
             [
-                origin[0] - v * z[0] + rad * (cu * x[0] + su * y[0]),
-                origin[1] - v * z[1] + rad * (cu * x[1] + su * y[1]),
-                origin[2] - v * z[2] + rad * (cu * x[2] + su * y[2]),
+                origin[0] + v * z[0] + rad * (cu * x[0] + su * y[0]),
+                origin[1] + v * z[1] + rad * (cu * x[1] + su * y[1]),
+                origin[2] + v * z[2] + rad * (cu * x[2] + su * y[2]),
             ]
         }
         SurfaceKind::Sphere {
@@ -311,16 +316,40 @@ fn eval_surface_pt(surf: &SurfaceData, u: f64, v: f64) -> [f64; 3] {
             if ns.poles.is_empty() {
                 return [0.0; 3];
             }
-            let row_pts: Vec<[f64; 3]> = ns
-                .poles
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    let w = ns.weights.as_ref().and_then(|ws| ws.get(i).map(Vec::as_slice));
-                    eval_bspline_dim(v, ns.v_degree, &ns.v_knots, &ns.v_mults, row, w)
-                })
-                .collect();
-            eval_bspline_dim(u, ns.u_degree, &ns.u_knots, &ns.u_mults, &row_pts, None)
+            if let Some(ws) = &ns.weights {
+                let mut row_pts: Vec<[f64; 4]> = Vec::with_capacity(ns.poles.len());
+                for (i, row) in ns.poles.iter().enumerate() {
+                    let w_row = ws.get(i);
+                    let hom_row: Vec<[f64; 4]> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &p)| {
+                            let w = w_row.and_then(|r| r.get(j).copied()).unwrap_or(1.0);
+                            [p[0] * w, p[1] * w, p[2] * w, w]
+                        })
+                        .collect();
+                    row_pts.push(eval_bspline_dim(
+                        v,
+                        ns.v_degree,
+                        &ns.v_knots,
+                        &ns.v_mults,
+                        &hom_row,
+                        None,
+                    ));
+                }
+                let hom = eval_bspline_dim(u, ns.u_degree, &ns.u_knots, &ns.u_mults, &row_pts, None);
+                let w = if hom[3].abs() > 1e-15 { hom[3] } else { 1.0 };
+                [hom[0] / w, hom[1] / w, hom[2] / w]
+            } else {
+                let row_pts: Vec<[f64; 3]> = ns
+                    .poles
+                    .iter()
+                    .map(|row| {
+                        eval_bspline_dim(v, ns.v_degree, &ns.v_knots, &ns.v_mults, row, None)
+                    })
+                    .collect();
+                eval_bspline_dim(u, ns.u_degree, &ns.u_knots, &ns.u_mults, &row_pts, None)
+            }
         }
         SurfaceKind::Swept {
             direction,
@@ -387,9 +416,9 @@ fn eval_surface_normal(surf: &SurfaceData, u: f64, v: f64, sense: Sense) -> [f64
             let (su, cu) = u.sin_cos();
             let r_dir = [cu * x[0] + su * y[0], cu * x[1] + su * y[1], cu * x[2] + su * y[2]];
             norm3([
-                cos_half_angle * r_dir[0] + sin_half_angle * z[0],
-                cos_half_angle * r_dir[1] + sin_half_angle * z[1],
-                cos_half_angle * r_dir[2] + sin_half_angle * z[2],
+                cos_half_angle * r_dir[0] - sin_half_angle * z[0],
+                cos_half_angle * r_dir[1] - sin_half_angle * z[1],
+                cos_half_angle * r_dir[2] - sin_half_angle * z[2],
             ])
         }
         SurfaceKind::Sphere {
@@ -796,7 +825,7 @@ fn inverse_uv_hint(surf: &SurfaceData, p: [f64; 3], prev_u: Option<f64>) -> [f64
             let (x, y, z) = ortho_frame(*axis, *x_axis);
             let d = sub3(p, *origin);
             let u = wrap_angle(dot3(d, y).atan2(dot3(d, x)), prev_u);
-            let v = -dot3(d, z);
+            let v = dot3(d, z);
             [u, v]
         }
         SurfaceKind::Sphere {
@@ -835,6 +864,7 @@ fn inverse_uv_hint(surf: &SurfaceData, p: [f64; 3], prev_u: Option<f64>) -> [f64
 fn tessellate_analytic_or_nurbs_face<F>(
     face: &Face,
     loops_3d: &[Vec<[f64; 3]>],
+    isolated_apex: Option<[f64; 3]>,
     add_tri: &mut F,
 ) where
     F: FnMut([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3]),
@@ -1052,6 +1082,52 @@ fn tessellate_analytic_or_nurbs_face<F>(
         return;
     }
 
+    // Special case: cone face with single rim loop and an isolated apex vertex
+    if matches!(face.surface.kind, SurfaceKind::Cone { .. })
+        && loops_3d.len() == 1
+        && loops_3d[0].len() >= 3
+    {
+        if let Some(apex_pt) = isolated_apex {
+            let l0 = &loops_3d[0];
+            let mut uvs0 = Vec::with_capacity(l0.len());
+            let mut prev_u = None;
+            for &p in l0 {
+                let uv = inverse_uv_hint(&face.surface, p, prev_u);
+                prev_u = Some(uv[0]);
+                uvs0.push(uv);
+            }
+            let uv_apex = inverse_uv_hint(&face.surface, apex_pt, prev_u);
+            let m = l0.len();
+            for k in 0..m {
+                let kn = (k + 1) % m;
+                let pa = l0[k];
+                let pb = l0[kn];
+                let na = eval_surface_normal(&face.surface, uvs0[k][0], uvs0[k][1], face.sense);
+                let nb = eval_surface_normal(&face.surface, uvs0[kn][0], uvs0[kn][1], face.sense);
+                let mut du = uvs0[kn][0] - uvs0[k][0];
+                if du > PI {
+                    du -= TAU;
+                }
+                if du < -PI {
+                    du += TAU;
+                }
+                let u_mid = uvs0[k][0] + 0.5 * du;
+                let n_ap = eval_surface_normal(&face.surface, u_mid, uv_apex[1], face.sense);
+                let nav = [
+                    na[0] + nb[0] + n_ap[0],
+                    na[1] + nb[1] + n_ap[1],
+                    na[2] + nb[2] + n_ap[2],
+                ];
+                if dot3(cross3(sub3(pb, pa), sub3(apex_pt, pa)), nav) >= 0.0 {
+                    add_tri(pa, pb, apex_pt, na, nb, n_ap);
+                } else {
+                    add_tri(pa, apex_pt, pb, na, n_ap, nb);
+                }
+            }
+            return;
+        }
+    }
+
     // Special case: cylinder or cone face bounded by two closed circular loops (seam-free sleeve)
     if loops_3d.len() == 2
         && matches!(
@@ -1084,13 +1160,18 @@ fn tessellate_analytic_or_nurbs_face<F>(
                     best_off = j;
                 }
             }
-            let dir1: isize = if uvs1[(best_off + 1) % l1.len()][0] - uvs1[best_off][0] >= 0.0 {
-                if uvs0[1][0] - uvs0[0][0] >= 0.0 { 1 } else { -1 }
-            } else if uvs0[1][0] - uvs0[0][0] >= 0.0 {
-                -1
-            } else {
-                1
+            let wrap_du = |mut du: f64| -> f64 {
+                while du > PI {
+                    du -= TAU;
+                }
+                while du < -PI {
+                    du += TAU;
+                }
+                du
             };
+            let du0 = wrap_du(uvs0[1][0] - uvs0[0][0]);
+            let du1 = wrap_du(uvs1[(best_off + 1) % l1.len()][0] - uvs1[best_off][0]);
+            let dir1: isize = if (du1 >= 0.0) == (du0 >= 0.0) { 1 } else { -1 };
             let m = l0.len();
             for k in 0..m {
                 let kn = (k + 1) % m;
@@ -1291,6 +1372,7 @@ fn append_transformed_body(
             continue;
         }
         let mut loops_3d = Vec::with_capacity(f.loops.len());
+        let mut isolated_apex: Option<[f64; 3]> = None;
         for lp in &f.loops {
             let mut ring = Vec::new();
             for ce in &lp.coedges {
@@ -1309,6 +1391,12 @@ fn append_transformed_body(
             }
             if ring.len() >= 3 {
                 loops_3d.push(ring);
+            } else if isolated_apex.is_none() {
+                if let Some(vi) = lp.isolated_vertex {
+                    if let Some(v) = model.vertices.get(&vi) {
+                        isolated_apex = Some(xform_pt(v.point));
+                    }
+                }
             }
         }
 
@@ -1384,7 +1472,7 @@ fn append_transformed_body(
             }
         };
 
-        tessellate_analytic_or_nurbs_face(&eff_face, &loops_3d, &mut add_tri);
+        tessellate_analytic_or_nurbs_face(&eff_face, &loops_3d, isolated_apex, &mut add_tri);
     }
 }
 
