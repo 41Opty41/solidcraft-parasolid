@@ -31,7 +31,7 @@
     }],
     "limits": {
       "fuel": 100000000000,
-      "memory_mib": 128,
+      "memory_mib": 4096,
       "deadline_ms": 120000,
       "stack_kib": 8192
     }
