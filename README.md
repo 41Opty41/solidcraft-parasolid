@@ -70,7 +70,7 @@ This repository ships two companion SolidCraft `craft:plugin@0.2.0` WebAssembly 
 ## Verification Summary (SolidCraft `v0.50.0`)
 
 - `cargo test --workspace`: all unit & integration tests pass (XT parsing, NX `.prt` SPLMSSTR/OLE2 extraction, STEP export, assemblies/colors, coplanar mesh-to-Brep roundtrip, watertight tessellation & exact divergence-theorem mass properties).
-- `solidcraft-cli plugin check` (`0.50.0`): **`0` errors, `0` warnings** on both `solidcraft-parasolid` (importer) and `solidcraft-parasolid-export` (exporter).
+- `solidcraft-cli plugin check` (`0.50.0`): **`0` errors** on both `solidcraft-parasolid` (1 expected ceiling warning because `memory_mib: 4096` exceeds SolidCraft's default `128 MiB` host ceiling) and `solidcraft-parasolid-export` (`0` warnings).
 - `solidcraft-cli plugin test --require-cases` (`0.50.0`):
   - **Importer (`solidcraft-parasolid 0.3.1`)**: **14/14** cases passed (`box`, `box.x_t`, `cylinder`, `cone_frustum`, `cone_apex`, `plate_with_hole`, `nx_plate.prt`, `sphere`, `two_boxes`, `nurbs_sheet`, `colored_box`, `assembly_two_parts`, `corrupt`, `empty`).
   - **Exporter (`solidcraft-parasolid-export 0.1.0`)**: **3/3** cases passed (`box_export_xb`, `cylinder_export_xb`, `plate_export_xt`), plus OCCT roundtrip verification.

@@ -2,6 +2,12 @@
 
 All notable changes to `solidcraft-parasolid` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Importer memory ceiling (`4096 MiB`):** Raised `solidcraft-parasolid` `runtime.limits.memory_mib` to `4096` to handle large Parasolid `.x_t`/`.x_b` files (PR [#2](https://github.com/41Opty41/solidcraft-parasolid/pull/2) by `@tommrazek`).
+- **Peak memory optimization:** Made `.x_t` text parsing zero-copy (eliminating the full-file newline-stripping copy in `xt.rs`), pre-reserved exact input buffer capacity in `solidcraft-parasolid-wasm`, dropped raw input and extracted B-rep buffers before STEP/JSON phases, and streamed the design JSON directly to `design::write` in 1 MiB chunks.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed

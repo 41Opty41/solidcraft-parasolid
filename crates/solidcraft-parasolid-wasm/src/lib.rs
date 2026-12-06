@@ -1,10 +1,16 @@
 wit_bindgen::generate!({ path: "wit", world: "importer-plugin" });
 
+use std::io::{self, Write};
+
 use craft::plugin::types::{FieldFailure, PluginError};
 use craft::plugin::{control, design, source};
 use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
-use xtopen_core::{convert_bytes_to_step, StepOptions, StepSchema, StepUnits, XtError};
+use xtopen_core::{
+    dumps_step_with_warnings, parse_and_extract_brep, StepOptions, StepSchema, StepUnits, XtError,
+};
+
+const IO_CHUNK_BYTES: usize = 1 << 20;
 
 struct Importer;
 
@@ -19,12 +25,23 @@ impl Guest for Importer {
         }
 
         let opts = parse_options(&options)?;
-        let mut bytes = Vec::with_capacity(file.size.min(16 << 20) as usize);
+        let file_size = usize::try_from(file.size).map_err(|_| {
+            PluginError::LimitExceeded(format!(
+                "input size ({} bytes) exceeds 32-bit WebAssembly address space",
+                file.size
+            ))
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(file_size).map_err(|e| {
+            PluginError::LimitExceeded(format!(
+                "failed to reserve {file_size} bytes for input file: {e}"
+            ))
+        })?;
         while (bytes.len() as u64) < file.size {
             if control::cancelled() {
                 return Err(PluginError::Cancelled);
             }
-            let chunk = source::read("", bytes.len() as u64, 1 << 20)?;
+            let chunk = source::read("", bytes.len() as u64, IO_CHUNK_BYTES as u32)?;
             if chunk.is_empty() {
                 break;
             }
@@ -38,38 +55,52 @@ impl Guest for Importer {
         let mut step_opts = opts;
         step_opts.name = strip_ext(&file.name);
 
-        let converted = convert_bytes_to_step(&bytes, &step_opts).map_err(|err| match err {
+        let mut model = parse_and_extract_brep(&bytes).map_err(|err| match err {
             XtError::InvalidInput(msg) => invalid("file", msg),
             XtError::Unsupported(msg) => PluginError::Unsupported(msg),
         })?;
+        drop(bytes);
 
-        let design_doc = json!({
-            "format": "solidcraft/67",
-            "name": "",
-            "units": "mm",
-            "params": [],
-            "features": [{
-                "id": 1,
-                "name": "Import1",
-                "suppressed": false,
-                "body_names": [],
-                "param_names": [],
-                "type": "import",
-                "file": file.name,
-                "step": converted.step
-            }],
-            "next_id": 2,
-            "reserved_body_names": [],
-            "next_component_color_index": 0
-        });
-
-        let payload = design_doc.to_string();
-        for chunk in payload.as_bytes().chunks(1 << 20) {
-            design::write(chunk)?;
+        if model.faces.is_empty() {
+            return Err(PluginError::Unsupported(
+                "Parasolid file contains no B-rep faces to import".into(),
+            ));
+        }
+        if control::cancelled() {
+            return Err(PluginError::Cancelled);
         }
 
-        let loss_items: Vec<Value> = converted
-            .warnings
+        let (step, step_warnings) = dumps_step_with_warnings(&model, &step_opts);
+        let bodies = model.bodies.len();
+        let assemblies = model.assemblies.len();
+        let instances = model.instances.len();
+        let faces = model.faces.len();
+        let edges = model.edges.len();
+        let format_kind = std::mem::take(&mut model.header.format_kind);
+        let mut warnings = std::mem::take(&mut model.warnings);
+        warnings.extend(step_warnings);
+        drop(model);
+
+        let mut writer = DesignWriter::new();
+        writer
+            .write_all(
+                br#"{"format":"solidcraft/67","name":"","units":"mm","params":[],"features":[{"id":1,"name":"Import1","suppressed":false,"body_names":[],"param_names":[],"type":"import","file":"#,
+            )
+            .map_err(|e| writer.take_error_or(e))?;
+        write_json_str(&mut writer, &file.name)?;
+        writer
+            .write_all(br#","step":"#)
+            .map_err(|e| writer.take_error_or(e))?;
+        write_json_str(&mut writer, &step)?;
+        drop(step);
+        writer
+            .write_all(
+                br#"}],"next_id":2,"reserved_body_names":[],"next_component_color_index":0}"#,
+            )
+            .map_err(|e| writer.take_error_or(e))?;
+        writer.finish()?;
+
+        let loss_items: Vec<Value> = warnings
             .iter()
             .map(|w| {
                 let title = if w.code == "dropped_face" {
@@ -87,23 +118,101 @@ impl Guest for Importer {
             })
             .collect();
 
-        let summary = if converted.assemblies > 0 && converted.instances > 0 {
+        let summary = if assemblies > 0 && instances > 0 {
             format!(
                 "Imported {} assembly/assemblies ({} instances), {} body/bodies, {} faces, {} edges from Parasolid ({})",
-                converted.assemblies,
-                converted.instances,
-                converted.bodies,
-                converted.faces,
-                converted.edges,
-                converted.format_kind
+                assemblies,
+                instances,
+                bodies,
+                faces,
+                edges,
+                format_kind
             )
         } else {
             format!(
                 "Imported {} body/bodies, {} faces, {} edges from Parasolid ({})",
-                converted.bodies, converted.faces, converted.edges, converted.format_kind
+                bodies, faces, edges, format_kind
             )
         };
         Ok(json!({ "summary": summary, "items": loss_items }).to_string())
+    }
+}
+
+struct DesignWriter {
+    buf: Vec<u8>,
+    plugin_err: Option<PluginError>,
+}
+
+impl DesignWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(IO_CHUNK_BYTES),
+            plugin_err: None,
+        }
+    }
+
+    fn take_error_or(&mut self, err: impl ToString) -> PluginError {
+        self.plugin_err
+            .take()
+            .unwrap_or_else(|| invalid("design", err))
+    }
+
+    fn finish(mut self) -> Result<(), PluginError> {
+        if let Some(err) = self.plugin_err.take() {
+            return Err(err);
+        }
+        if let Err(err) = self.flush() {
+            return Err(self.take_error_or(err));
+        }
+        Ok(())
+    }
+}
+
+fn send_host_chunk(plugin_err: &mut Option<PluginError>, chunk: &[u8]) -> io::Result<()> {
+    if control::cancelled() {
+        *plugin_err = Some(PluginError::Cancelled);
+        return Err(io::Error::other("cancelled"));
+    }
+    if let Err(err) = design::write(chunk) {
+        *plugin_err = Some(err);
+        return Err(io::Error::other("design::write failed"));
+    }
+    Ok(())
+}
+
+impl Write for DesignWriter {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            if self.buf.is_empty() && data.len() >= IO_CHUNK_BYTES {
+                send_host_chunk(&mut self.plugin_err, &data[..IO_CHUNK_BYTES])?;
+                data = &data[IO_CHUNK_BYTES..];
+                continue;
+            }
+            let take = (IO_CHUNK_BYTES - self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() == IO_CHUNK_BYTES {
+                send_host_chunk(&mut self.plugin_err, &self.buf)?;
+                self.buf.clear();
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            send_host_chunk(&mut self.plugin_err, &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+fn write_json_str(writer: &mut DesignWriter, value: &str) -> Result<(), PluginError> {
+    match serde_json::to_writer(&mut *writer, value) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(writer.take_error_or(err)),
     }
 }
 

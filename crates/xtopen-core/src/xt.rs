@@ -5,6 +5,58 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::schema::{builtin_schema, effective, FieldSpec};
 use crate::xb::{is_sch_4part, parse_common_header, ParseResult, XtError, XtHeader, XtNode, XtValue};
 
+struct SmallTok {
+    buf: [u8; 128],
+    len: usize,
+    spill: Vec<u8>,
+}
+
+impl SmallTok {
+    fn new() -> Self {
+        Self {
+            buf: [0; 128],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        if self.spill.is_empty() && self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.buf[..self.len]);
+            }
+            self.spill.push(b);
+        }
+    }
+
+    fn len(&self) -> usize {
+        if self.spill.is_empty() {
+            self.len
+        } else {
+            self.spill.len()
+        }
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        if self.spill.is_empty() {
+            self.len = self.len.min(new_len);
+        } else {
+            self.spill.truncate(new_len);
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        if self.spill.is_empty() {
+            &self.buf[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
+
 struct TextCur<'a> {
     s: &'a [u8],
     p: usize,
@@ -15,27 +67,44 @@ impl<'a> TextCur<'a> {
         Self { s: text, p: 0 }
     }
 
+    fn peek_raw(&self) -> Option<u8> {
+        let mut i = self.p;
+        while i < self.s.len() && matches!(self.s[i], b'\r' | b'\n') {
+            i += 1;
+        }
+        self.s.get(i).copied()
+    }
+
+    fn next_raw(&mut self) -> Option<u8> {
+        while self.p < self.s.len() && matches!(self.s[self.p], b'\r' | b'\n') {
+            self.p += 1;
+        }
+        if self.p >= self.s.len() {
+            None
+        } else {
+            let b = self.s[self.p];
+            self.p += 1;
+            Some(b)
+        }
+    }
+
     fn skip_ws(&mut self) {
-        while self.p < self.s.len() && matches!(self.s[self.p], b' ' | b'\t') {
+        while self.p < self.s.len() && matches!(self.s[self.p], b' ' | b'\t' | b'\r' | b'\n') {
             self.p += 1;
         }
     }
 
     fn peek_nonws(&self) -> Option<u8> {
         let mut i = self.p;
-        while i < self.s.len() && matches!(self.s[i], b' ' | b'\t') {
+        while i < self.s.len() && matches!(self.s[i], b' ' | b'\t' | b'\r' | b'\n') {
             i += 1;
         }
         self.s.get(i).copied()
     }
 
     fn read_byte(&mut self) -> Result<u8, XtError> {
-        if self.p >= self.s.len() {
-            return Err(XtError::InvalidInput("Unexpected end of XT text stream".into()));
-        }
-        let b = self.s[self.p];
-        self.p += 1;
-        Ok(b)
+        self.next_raw()
+            .ok_or_else(|| XtError::InvalidInput("Unexpected end of XT text stream".into()))
     }
 
     fn read_nonws_byte(&mut self) -> Result<u8, XtError> {
@@ -53,20 +122,28 @@ impl<'a> TextCur<'a> {
             return Ok(None);
         }
         let start = self.p;
-        if matches!(self.s[self.p], b'+' | b'-') {
-            self.p += 1;
+        let mut tok = SmallTok::new();
+        if matches!(self.peek_raw(), Some(b'+' | b'-')) {
+            if let Some(b) = self.next_raw() {
+                tok.push(b);
+            }
         }
-        let digits_start = self.p;
-        while self.p < self.s.len() && self.s[self.p].is_ascii_digit() {
-            self.p += 1;
+        let digits_start = tok.len();
+        while let Some(b) = self.peek_raw() {
+            if b.is_ascii_digit() {
+                self.next_raw();
+                tok.push(b);
+            } else {
+                break;
+            }
         }
-        if self.p == digits_start {
+        if tok.len() == digits_start {
             let ctx = String::from_utf8_lossy(&self.s[start..self.s.len().min(start + 20)]);
             return Err(XtError::InvalidInput(format!(
                 "Expected integer at offset {start}, got {ctx:?}"
             )));
         }
-        let s = std::str::from_utf8(&self.s[start..self.p])
+        let s = std::str::from_utf8(tok.as_bytes())
             .map_err(|_| XtError::InvalidInput("Non-UTF8 integer token".into()))?;
         let v = s
             .parse::<i64>()
@@ -84,19 +161,34 @@ impl<'a> TextCur<'a> {
             return Ok(None);
         }
         let start = self.p;
-        if matches!(self.s[self.p], b'+' | b'-') {
-            self.p += 1;
+        let mut tok = SmallTok::new();
+        if matches!(self.peek_raw(), Some(b'+' | b'-')) {
+            if let Some(b) = self.next_raw() {
+                tok.push(b);
+            }
         }
         let mut has_digits = false;
-        while self.p < self.s.len() && self.s[self.p].is_ascii_digit() {
-            has_digits = true;
-            self.p += 1;
-        }
-        if self.p < self.s.len() && self.s[self.p] == b'.' {
-            self.p += 1;
-            while self.p < self.s.len() && self.s[self.p].is_ascii_digit() {
+        while let Some(b) = self.peek_raw() {
+            if b.is_ascii_digit() {
                 has_digits = true;
-                self.p += 1;
+                self.next_raw();
+                tok.push(b);
+            } else {
+                break;
+            }
+        }
+        if self.peek_raw() == Some(b'.') {
+            if let Some(b) = self.next_raw() {
+                tok.push(b);
+            }
+            while let Some(b) = self.peek_raw() {
+                if b.is_ascii_digit() {
+                    has_digits = true;
+                    self.next_raw();
+                    tok.push(b);
+                } else {
+                    break;
+                }
             }
         }
         if !has_digits {
@@ -105,21 +197,32 @@ impl<'a> TextCur<'a> {
                 "Expected float at offset {start}, got {ctx:?}"
             )));
         }
-        if self.p < self.s.len() && matches!(self.s[self.p], b'e' | b'E') {
-            let save = self.p;
-            self.p += 1;
-            if self.p < self.s.len() && matches!(self.s[self.p], b'+' | b'-') {
-                self.p += 1;
+        if matches!(self.peek_raw(), Some(b'e' | b'E')) {
+            let save_p = self.p;
+            let save_tok = tok.len();
+            if let Some(b) = self.next_raw() {
+                tok.push(b);
             }
-            let exp_start = self.p;
-            while self.p < self.s.len() && self.s[self.p].is_ascii_digit() {
-                self.p += 1;
+            if matches!(self.peek_raw(), Some(b'+' | b'-')) {
+                if let Some(b) = self.next_raw() {
+                    tok.push(b);
+                }
             }
-            if self.p == exp_start {
-                self.p = save;
+            let exp_start = tok.len();
+            while let Some(b) = self.peek_raw() {
+                if b.is_ascii_digit() {
+                    self.next_raw();
+                    tok.push(b);
+                } else {
+                    break;
+                }
+            }
+            if tok.len() == exp_start {
+                self.p = save_p;
+                tok.truncate(save_tok);
             }
         }
-        let s = std::str::from_utf8(&self.s[start..self.p])
+        let s = std::str::from_utf8(tok.as_bytes())
             .map_err(|_| XtError::InvalidInput("Non-UTF8 float token".into()))?;
         let v = s
             .parse::<f64>()
@@ -156,6 +259,21 @@ impl<'a> TextCur<'a> {
         }
     }
 
+    fn read_raw_bytes(&mut self, count: usize) -> Result<Vec<u8>, XtError> {
+        if self.peek_raw() == Some(b' ') {
+            self.next_raw();
+        }
+        let avail = self.s.len().saturating_sub(self.p);
+        let mut out = Vec::with_capacity(count.min(avail));
+        for _ in 0..count {
+            let b = self.next_raw().ok_or_else(|| {
+                XtError::InvalidInput(format!("Unexpected EOF reading {count} bytes at {}", self.p))
+            })?;
+            out.push(b);
+        }
+        Ok(out)
+    }
+
     fn read_short_string(&mut self) -> Result<String, XtError> {
         let Some(len_i) = self.read_int()? else {
             return Ok(String::new());
@@ -164,17 +282,8 @@ impl<'a> TextCur<'a> {
             return Ok(String::new());
         }
         let len = len_i as usize;
-        if self.p < self.s.len() && self.s[self.p] == b' ' {
-            self.p += 1;
-        }
-        if self.p.saturating_add(len) > self.s.len() {
-            return Err(XtError::InvalidInput(format!(
-                "Unexpected EOF reading string of length {len}"
-            )));
-        }
-        let out = String::from_utf8_lossy(&self.s[self.p..self.p + len]).into_owned();
-        self.p += len;
-        Ok(out)
+        let raw = self.read_raw_bytes(len)?;
+        Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 }
 
@@ -288,14 +397,7 @@ pub fn parse_xt(raw: &[u8]) -> Result<ParseResult, XtError> {
         body_bytes = &raw[i + rel_nl + 1..];
     }
 
-    let mut stream = Vec::with_capacity(body_bytes.len());
-    for &b in body_bytes {
-        if b != b'\r' && b != b'\n' {
-            stream.push(b);
-        }
-    }
-
-    let mut cur = TextCur::new(&stream);
+    let mut cur = TextCur::new(body_bytes);
     cur.skip_ws();
     let tag = cur.read_byte()?;
     if tag != b'T' {
@@ -476,21 +578,10 @@ pub fn parse_xt(raw: &[u8]) -> Result<ParseResult, XtError> {
             };
 
             let vals = if f.code == 'c' && el == 1 {
-                if cur.p < cur.s.len() && cur.s[cur.p] == b' ' {
-                    cur.p += 1;
-                }
-                if cur.p.saturating_add(count) > cur.s.len() {
-                    return Err(XtError::InvalidInput(format!(
-                        "Unexpected EOF reading {count} chars at {}",
-                        cur.p
-                    )));
-                }
-                let out = cur.s[cur.p..cur.p + count]
-                    .iter()
-                    .map(|&b| XtValue::Byte(b))
-                    .collect();
-                cur.p += count;
-                out
+                cur.read_raw_bytes(count)?
+                    .into_iter()
+                    .map(XtValue::Byte)
+                    .collect()
             } else {
                 let mut out = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -523,6 +614,44 @@ pub fn parse_xt(raw: &[u8]) -> Result<ParseResult, XtError> {
             common_header: common_meta,
         },
         nodes,
-        remaining_bytes: cur.s.len().saturating_sub(cur.p),
+        remaining_bytes: cur.s[cur.p..]
+            .iter()
+            .filter(|&&b| b != b'\r' && b != b'\n')
+            .count(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xt_handles_crlf_inside_tokens() {
+        let base = b"T9 testmod13 9 sch_12000 0 \
+84 255 11 1 HelloWorld! \
+83 255 2 2 1.25e-2 -42.5 \
+82 255 2 3 -12345 67890 \
+1 0 ";
+        let wrapped = b"T9 test\r\nmod13 9 sch\n_12000 0 \
+8\n4 25\r\n5 1\r\n1 1 Hel\r\nloWor\nld! \
+83 255 2 2 1.2\r\n5e\n-\r\n2 -4\r\n2.5 \
+82 255 2 3 -12\r\n345 678\n90 \
+1 0 \r\n";
+
+        let a = parse_xt(base).expect("base .x_t should parse");
+        let b = parse_xt(wrapped).expect("wrapped .x_t should parse");
+        assert_eq!(a.header.modeler, b.header.modeler);
+        assert_eq!(a.header.schema_name, b.header.schema_name);
+        assert_eq!(a.header.max_node, b.header.max_node);
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        assert_eq!(a.nodes.len(), 3);
+        assert_eq!(a.remaining_bytes, b.remaining_bytes);
+        for (na, nb) in a.nodes.iter().zip(&b.nodes) {
+            assert_eq!(na.type_id, nb.type_id);
+            assert_eq!(na.name, nb.name);
+            assert_eq!(na.index, nb.index);
+            assert_eq!(na.varlen, nb.varlen);
+            assert_eq!(na.fields, nb.fields);
+        }
+    }
 }
