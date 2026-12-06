@@ -2,7 +2,7 @@
 
 All notable changes to `solidcraft-parasolid` are documented in this file.
 
-## [Unreleased]
+## [0.3.2] - 2026-12-06
 
 ### Changed
 - **Importer memory ceiling (`4096 MiB`):** Raised `solidcraft-parasolid` `runtime.limits.memory_mib` to `4096` to handle large Parasolid `.x_t`/`.x_b` files (PR [#2](https://github.com/41Opty41/solidcraft-parasolid/pull/2) by `@tommrazek`).
